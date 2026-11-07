@@ -1,4 +1,4 @@
-/* Envoie les notifications push de Box Score (nouvelle séance, message du coach, réaction reçue, séance validée par un autre athlète,
+/* Envoie les notifications push de Box Score, aux navigateurs (Web Push) et à l'appli iPhone (Firebase Cloud Messaging / APNs) (nouvelle séance, message du coach, réaction reçue, séance validée par un autre athlète,
    résumé de la semaine — à tous les abonnés, coach compris — et, pour le coach seulement, nouvelle inscription et nouvel abonnement payant/essai).
    Lancé toutes les 15 minutes par .github/workflows/notify.yml. L'état (dernier passage, notifications déjà envoyées)
    est gardé dans Firestore : config/pushState. Il est enregistré AVANT l'envoi : en cas de plantage pendant l'envoi, mieux vaut une notification
@@ -181,8 +181,26 @@ if (subscribed.length && coachUid) {
 await saveState();
 
 let ok = 0, gone = 0, fail = 0;
+const FCM_DEAD = new Set(['messaging/registration-token-not-registered', 'messaging/invalid-registration-token']);
 for (const s of subs) {
   for (const m of msgs[s.uid] || []) {
+    if (s.fcm) {
+      /* appli iPhone : notification Firebase Cloud Messaging (APNs). « go » part dans les données et ouvre le bon onglet au toucher. */
+      try {
+        await admin.messaging().send({
+          token: s.fcm,
+          notification: { title: m.title || 'Box Score', body: m.body || '' },
+          data: { go: String(m.go || 'feed'), tag: String(m.tag || '') },
+          apns: { headers: { 'apns-collapse-id': String(m.tag || 'bs').slice(0, 60), 'apns-expiration': String(Math.floor(Date.now() / 1000) + 86400) }, payload: { aps: { sound: 'default' } } }
+        });
+        ok++;
+      } catch (e) {
+        if (FCM_DEAD.has(e.code)) { try { await db.doc('pushSubs/' + s.id).delete(); } catch (_) {} gone++; break; } /* jeton expiré ou appli désinstallée */
+        fail++; console.error('Échec d’envoi iPhone (' + (e.code || '?') + ') : ' + (e.message || e));
+      }
+      continue;
+    }
+    if (!s.endpoint) continue;
     try {
       await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
         JSON.stringify({ title: 'Box Score', ...m }), { TTL: 86400, urgency: 'normal' });
