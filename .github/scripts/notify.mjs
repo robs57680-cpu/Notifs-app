@@ -130,9 +130,9 @@ try {
    - Classement « avant midi » figé au 1er passage après 12 h ; « journée » figé à minuit (1er passage après 0 h, pas comptés jusqu'à 23 h 59).
      Le podium de la journée n'est prévenu qu'à partir de 8 h (pas de notification la nuit).
      Écrit dans config/stepsWin = { days: { 'AAAA-MM-JJ': { noon: [{uid, steps, spins}], day: [...] } } } (14 derniers jours).
-     Les tours de roue (spins) viennent de config/challenges.steps = { on, noon: [1er, 2e, 3e], day: [...] } (3 / 2 / 1 par défaut).
+     Les tours de roue (spins) viennent de config/challenges.steps = { on, noon: [1er, 2e, 3e], day: [...] } (1 / 0 / 0 par défaut).
    - Le podium reçoit une notification (clé « swn:jour:noon|day »). */
-const SW_DEF = [3, 2, 1];
+const SW_DEF = [1, 0, 0]; /* par défaut : 1 tour de roue au 1er seulement */
 const parisParts = dt => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
   .formatToParts(dt).map(x => [x.type, x.value]));
 const pNow = parisParts(now), todayP = `${pNow.year}-${pNow.month}-${pNow.day}`, hourP = Number(pNow.hour);
