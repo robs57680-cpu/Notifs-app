@@ -127,7 +127,8 @@ try {
 /* ---------- DÉFIS DES PAS (Top de la communauté) ----------
    activity/{uid} = { day, steps, at, noon (pas de 0 h à 12 h), y: { day, steps } (total exact d'hier) }, écrit par l'appli.
    - Rappels : 11 h → 11 h 59 « avant midi » (clé « sn:jour »), 20 h → 20 h 59 « journée » (clé « sd:jour »), aux comptes qui ont relié Santé.
-   - Classement « avant midi » figé au 1er passage après 12 h ; « journée » figé le lendemain à partir de 7 h.
+   - Classement « avant midi » figé au 1er passage après 12 h ; « journée » figé à minuit (1er passage après 0 h, pas comptés jusqu'à 23 h 59).
+     Le podium de la journée n'est prévenu qu'à partir de 8 h (pas de notification la nuit).
      Écrit dans config/stepsWin = { days: { 'AAAA-MM-JJ': { noon: [{uid, steps, spins}], day: [...] } } } (14 derniers jours).
      Les tours de roue (spins) viennent de config/challenges.steps = { on, noon: [1er, 2e, 3e], day: [...] } (3 / 2 / 1 par défaut).
    - Le podium reçoit une notification (clé « swn:jour:noon|day »). */
@@ -156,18 +157,23 @@ try {
     const todo = [];
     if (hourP >= 12 && todayP >= cfg.since && !(W[todayP] && W[todayP].noon)) todo.push(['noon', todayP]);
     const yest = addDays(todayP, -1);
-    if (hourP >= 7 && yest >= cfg.since && !(W[yest] && W[yest].day)) todo.push(['day', yest]);
+    if (yest >= cfg.since && !(W[yest] && W[yest].day)) todo.push(['day', yest]);
+    const days = {};
+    for (const [d, o] of Object.entries(W)) if (d >= addDays(todayP, -14)) days[d] = o;
     if (todo.length) {
-      const days = {};
-      for (const [d, o] of Object.entries(W)) if (d >= addDays(todayP, -14)) days[d] = o;
       for (const [k, D] of todo) {
         const l = podium(k, D);
         days[D] = { ...(days[D] || {}), [k]: l, [k + 'At']: now.toISOString() };
         console.log(`Défi des pas ${k === 'noon' ? 'avant midi' : 'journée'} du ${D} : ${l.map(x => (pseudoOf[x.uid] || '?') + ' ' + x.steps).join(', ') || 'personne'}`);
-        const key = 'swn:' + D + ':' + k;
-        if (!done.has(key)) { swKeys.push(key); l.forEach((x, i) => { if (x.spins > 0) swWin.push({ ...x, rank: i + 1, k, D }); }); }
       }
       await db.doc('config/stepsWin').set({ days, at: now.toISOString() });
+    }
+    /* podium prévenu : avant midi dès que le classement est figé ; journée (figée à minuit) à partir de 8 h */
+    const warn = [['noon', todayP, true], ['day', yest, hourP >= 8]];
+    for (const [k, D, ok] of warn) {
+      const l = days[D] && Array.isArray(days[D][k]) ? days[D][k] : null, key = 'swn:' + D + ':' + k;
+      if (!ok || !l || done.has(key) || D < cfg.since) continue;
+      swKeys.push(key); l.forEach((x, i) => { if (x.spins > 0) swWin.push({ ...x, rank: i + 1, k, D }); });
     }
     /* rappels */
     const remind = (k, key) => {
@@ -280,7 +286,7 @@ if (newBonus.length) {
     const pos = r.rank > 0 ? ` (tu es ${rk(r.rank)} pour l'instant)` : '';
     add(r.uid, r.k === 'noon'
       ? { tag: 'steps', title: '☀️ Défi des pas avant midi', body: `Plus qu'une heure ! Ouvre Box Score pour mettre tes pas à jour${pos}.`, go: 'feed' }
-      : { tag: 'steps', title: '🌙 Défi des pas de la journée', body: `Ouvre Box Score ce soir pour mettre tes pas à jour${pos}. Classement arrêté demain matin.`, go: 'feed' });
+      : { tag: 'steps', title: '🌙 Défi des pas de la journée', body: `Ouvre Box Score ce soir pour mettre tes pas à jour${pos}. Classement arrêté à minuit.`, go: 'feed' });
   }
   for (const w of swWin) {
     if (!withDevice.has(w.uid)) continue;
