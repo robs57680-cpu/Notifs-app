@@ -1,5 +1,7 @@
-/* Envoie les notifications push de Box Score, aux navigateurs (Web Push) et aux applis iPhone / Android (Firebase Cloud Messaging) (nouvelle séance, message du coach, réaction reçue, séance validée par un autre athlète,
-   rappel du bonus quotidien l'après-midi, défis des pas (rappels à 11 h et 20 h, classements figés, podium prévenu), résumé de la semaine — à tous les abonnés, coach compris — et, pour le coach seulement, nouvelle inscription et nouvel abonnement payant/essai).
+/* Envoie les notifications push de Box Score, aux navigateurs (Web Push) et aux applis iPhone / Android (Firebase Cloud Messaging) : message du coach, réaction reçue,
+   séance validée par un autre athlète (avec ses points, au plus une notification par heure, séances regroupées), défis des pas (rappels à 11 h et 20 h, classements figés, podium prévenu),
+   rappel du mercredi à 18 h pour ceux qui n'ont fait aucune séance de la semaine, résumé de la semaine — à tous les abonnés, coach compris — et, pour le coach seulement, nouvelle inscription.
+   2026-12-08 : supprimés à la demande de Robin — « nouvelle séance publiée », rappel du bonus quotidien de 16 h, nouvel abonnement payant (Stripe abandonné).
    Lancé toutes les 15 minutes par .github/workflows/notify.yml. L'état (dernier passage, notifications déjà envoyées)
    est gardé dans Firestore : config/pushState. Il est enregistré AVANT l'envoi : en cas de plantage pendant l'envoi, mieux vaut une notification
    manquée que des doublons à chaque passage suivant. (Ce fichier remplace notify-weekly-recap.mjs : ne pas l'importer en plus.) */
@@ -23,28 +25,31 @@ if (!st.exists) {
   console.log('Première exécution : état initialisé, aucune notification envoyée.');
   process.exit(0);
 }
-const { lastRun, sent = [], seenSubs } = st.data();
+const { lastRun, sent = [], sessLast } = st.data();
 const since = new Date(new Date(lastRun).getTime() - OVERLAP_MS).toISOString();
 const done = new Set(sent);
 
-const [wSnap, rSnap, aSnap, lSnap, subSnap] = await Promise.all([
-  db.collection('wods').where('publishedAt', '>', since).get(),
+const [rSnap, aSnap, lSnap] = await Promise.all([
   db.collection('reactions').where('at', '>', since).get(),
   db.doc('config/announcement').get(),
-  db.collection('logs').get(),
-  db.collection('subs').get()
+  db.collection('logs').get()
 ]);
-const newWods = wSnap.docs.map(d => ({ ...d.data(), id: d.id, key: 'w:' + d.id + ':' + d.data().publishedAt })).filter(x => !done.has(x.key));
 const newRx = rSnap.docs.map(d => ({ ...d.data(), id: d.id, key: 'r:' + d.id + ':' + d.data().at })).filter(x => !done.has(x.key) && x.to && x.from !== x.to);
 /* séances validées par les athlètes (apparues dans le fil) : logs/{uid}.entries[date].at. Une séance n'est notifiée qu'une fois (clé uid + date),
-   même si l'athlète la modifie ensuite. Les REDO ne sont pas dans entries. */
+   même si l'athlète la modifie ensuite. Les REDO ne sont pas dans entries. Points : entries[date].pts, enregistrés par l'appli à la saisie (2026-12-08.1).
+   2026-12-08 : au plus UNE notification de séances validées par heure (sessLast = dernier envoi) ; entre deux envois, les séances s'accumulent
+   et partent regroupées au premier passage où l'heure est écoulée (on les cherche depuis le dernier envoi, pas depuis le dernier passage). */
+const SESS_GAP_MS = 60 * 60 * 1000;
+const sessReady = !sessLast || now.getTime() - new Date(sessLast).getTime() >= SESS_GAP_MS - 60 * 1000;
+const sessSince = sessLast ? new Date(Math.min(new Date(sessLast).getTime(), new Date(lastRun).getTime()) - OVERLAP_MS).toISOString() : since;
 const newSess = [];
-for (const d of lSnap.docs) {
+if (sessReady) for (const d of lSnap.docs) {
   const lg = d.data(), entries = lg.entries || {};
   for (const [date, e] of Object.entries(entries)) {
-    if (!e || !e.at || e.at <= since) continue;
+    if (!e || !e.at || e.at <= sessSince) continue;
     const key = 's:' + d.id + ':' + date;
-    if (!done.has(key)) newSess.push({ uid: d.id, pseudo: lg.pseudo, date, key });
+    const pts = Number(e.pts);
+    if (!done.has(key)) newSess.push({ uid: d.id, pseudo: lg.pseudo, date, key, pts: Number.isFinite(pts) && pts > 0 ? pts : null });
   }
 }
 /* message du coach : document unique config/announcement. Notifié une seule fois par id, seulement si le coach a laissé « notify:true »
@@ -73,15 +78,6 @@ try {
 } catch (e) {
   console.error('Liste des comptes impossible (droits du compte de service ?) : ' + (e.message || e));
 }
-/* nouveaux abonnements : documents subs/{uid} (écrits par la synchro Stripe) dont l'abonnement est en essai ou actif et dont le uid n'a jamais été notifié.
-   La liste des uid déjà vus est gardée à part (seenSubs), sans la limite KEEP. Au tout premier passage avec cette fonction (seenSubs absent),
-   les abonnements déjà présents sont marqués comme vus sans notification. */
-const subOk = d => d.active === true || d.status === 'trialing' || d.status === 'active';
-const currentSubs = subSnap.docs.filter(d => subOk(d.data())).map(d => ({ uid: d.id, plan: d.data().plan, status: d.data().status }));
-const firstSubRun = !Array.isArray(seenSubs);
-const seenSet = new Set(firstSubRun ? [] : seenSubs);
-const newSubs = firstSubRun ? [] : currentSubs.filter(x => !seenSet.has(x.uid));
-const seenSubsNext = [...new Set([...(firstSubRun ? [] : seenSubs), ...currentSubs.map(x => x.uid)])].slice(-5000);
 /* résumé de la semaine : le lundi de 5 h à 12 h (heure de Paris), une seule fois par lundi (clé « m:AAAA-MM-JJ » = ce lundi),
    seulement si la semaine écoulée (lundi → dimanche) avait au moins une séance. Passé 12 h, on ne l'envoie plus (la bannière du Fil prend le relais dans l'appli). */
 const RECAP_FROM_H = 5, RECAP_UNTIL_H = 12;
@@ -100,29 +96,29 @@ try {
 } catch (e) {
   console.error('Résumé de la semaine impossible : ' + (e.message || e));
 }
-/* rappel du bonus quotidien : l'après-midi, de 16 h à 19 h (heure de Paris), une seule fois par jour (clé « b:AAAA-MM-JJ »),
-   à chaque compte (coach compris) qui n'a pas encore récupéré son bonus du jour (clé « dc:AAAA-MM-JJ » absente de logs/{uid}.coinGot).
-   Le montant suit la même règle que l'appli : 5 coins, 20 coins le 7e jour d'affilée. */
-const BONUS_FROM_H = 16, BONUS_UNTIL_H = 19;
-const newBonus = [];
+/* rappel du mercredi (2026-12-08) : le mercredi de 18 h à 20 h (heure de Paris), une seule fois (clé « wed:AAAA-MM-JJ »),
+   aux athlètes (pas au coach) qui n'ont validé AUCUNE séance depuis lundi 0 h (date du 1er enregistrement e.at, heure de Paris),
+   y compris ceux qui n'ont encore jamais fait de séance. */
+const WED_FROM_H = 18, WED_UNTIL_H = 20;
+const newWed = [];
 try {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', weekday: 'short' })
     .formatToParts(now).map(x => [x.type, x.value]));
-  const hour = Number(p.hour), today = `${p.year}-${p.month}-${p.day}`, key = 'b:' + today;
-  if (hour >= BONUS_FROM_H && hour < BONUS_UNTIL_H && !done.has(key)) {
+  const hour = Number(p.hour), today = `${p.year}-${p.month}-${p.day}`, key = 'wed:' + today;
+  if (p.weekday === 'Wed' && hour >= WED_FROM_H && hour < WED_UNTIL_H && !done.has(key)) {
+    const monday = addDays(today, -2);
+    const dayP = iso => { const t = new Date(iso); if (isNaN(t)) return ''; const q = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(t).map(x => [x.type, x.value])); return `${q.year}-${q.month}-${q.day}`; };
     const users = [];
     for (const d of lSnap.docs) {
-      const lg = d.data(), cg = lg.coinGot || {};
-      if (!lg.pseudo || cg['dc:' + today] !== undefined) continue;
-      let n = 0, day = addDays(today, -1);
-      while (cg['dc:' + day] !== undefined && n < 4000) { n++; day = addDays(day, -1); }
-      const cycle = (n % 7) + 1; /* case du cycle de 7 jours que l'athlète récupérerait aujourd'hui */
-      users.push({ uid: d.id, coins: cycle === 7 ? 20 : 5, cycle });
+      const lg = d.data();
+      if (!lg.pseudo) continue;
+      const did = Object.values(lg.entries || {}).some(e => e && e.at && dayP(e.at) >= monday);
+      if (!did) users.push(d.id);
     }
-    newBonus.push({ key, users });
+    newWed.push({ key, users });
   }
 } catch (e) {
-  console.error('Rappel du bonus quotidien impossible : ' + (e.message || e));
+  console.error('Rappel du mercredi impossible : ' + (e.message || e));
 }
 /* ---------- DÉFIS DES PAS (Top de la communauté) ----------
    activity/{uid} = { day, steps, at, noon (pas de 0 h à 12 h), y: { day, steps } (total exact d'hier) }, écrit par l'appli.
@@ -189,10 +185,11 @@ try {
   console.error('Défis des pas impossibles : ' + (e.message || e));
 }
 
-console.log(`Nouvelles séances : ${newWods.length} · nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · nouveaux abonnements : ${newSubs.length} · rappel bonus : ${newBonus.length ? newBonus[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s)`);
+console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s)`);
 
-const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newWods.map(x => x.key), ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newBonus.map(x => x.key), ...swKeys].slice(-KEEP), seenSubs: seenSubsNext });
-if (!newWods.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newSubs.length && !newBonus.length && !swRem.length && !swWin.length) { await saveState(); process.exit(0); }
+const sessLastNext = newSess.length ? now.toISOString() : (sessLast || null);
+const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext });
+if (!newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length) { await saveState(); process.exit(0); }
 
 const subs = (await db.collection('pushSubs').get()).docs.map(d => ({ ...d.data(), id: d.id }));
 const coach = await db.doc('config/coach').get();
@@ -201,12 +198,6 @@ const coachUid = coach.exists ? coach.data().uid : null;
 const msgs = {};
 const add = (uid, m) => (msgs[uid] = msgs[uid] || []).push(m);
 
-if (newWods.length) {
-  const body = newWods.length === 1
-    ? `Nouvelle séance : « ${cut(newWods[0].title, 60)} ». Elle t'attend !`
-    : `${newWods.length} nouvelles séances t'attendent !`;
-  for (const uid of new Set(subs.map(s => s.uid))) if (uid !== coachUid) add(uid, { tag: 'wod', body, go: 'today' });
-}
 if (newAnn.length) {
   const a = newAnn[0];
   for (const uid of new Set(subs.map(s => s.uid))) if (uid !== coachUid) add(uid, { tag: 'ann', title: cut(a.title, 60) || 'Message du coach', body: cut(a.text, 140), go: 'feed' });
@@ -237,10 +228,13 @@ if (newSess.length) {
     const l = newSess.filter(x => x.uid !== uid); /* pas de notification pour sa propre séance */
     if (!l.length) continue;
     const names = [...new Set(l.map(x => cut(x.pseudo || 'Un athlète', 24)))];
+    const fpts = n => n.toLocaleString('fr-FR', { maximumFractionDigits: 2 }) + (n >= 2 ? ' points' : ' point');
+    const ptsOf = n => l.filter(x => cut(x.pseudo || 'Un athlète', 24) === n && x.pts).reduce((a, x) => a + x.pts, 0);
     const body = l.length === 1
-      ? `${names[0]} a validé « ${cut((wods[l[0].date] || {}).title || 'sa séance', 60)} »`
-      : names.length === 1 ? `${names[0]} a validé ${l.length} séances`
-      : `${names[0]} et ${names.length - 1} autre${names.length > 2 ? 's' : ''} ont validé leur séance`;
+      ? `${names[0]} a validé « ${cut((wods[l[0].date] || {}).title || 'sa séance', 60)} »${l[0].pts ? ` et a marqué ${fpts(l[0].pts)} sur la séance` : ''}`
+      : names.length === 1 ? `${names[0]} a validé ${l.length} séances${ptsOf(names[0]) ? ` et a marqué ${fpts(ptsOf(names[0]))}` : ''}`
+      : names.length === 2 ? `${names.map(n => n + (ptsOf(n) ? ` (${fpts(ptsOf(n))})` : '')).join(' et ')} ont validé leur séance`
+      : `${names[0]}${ptsOf(names[0]) ? ` (${fpts(ptsOf(names[0]))})` : ''} et ${names.length - 1} autres ont validé leur séance`;
     add(uid, { tag: 'session', body, go: 'feed' });
   }
 }
@@ -255,25 +249,12 @@ if (joined.length && coachUid) {
   add(coachUid, { tag: 'signup', title: joined.length === 1 ? 'Nouvel inscrit' : 'Nouveaux inscrits', body, go: 'feed' });
 }
 
-/* nouvel abonnement : notification pour le coach uniquement (pas pour son propre compte) */
-const subscribed = newSubs.filter(x => x.uid !== coachUid);
-if (subscribed.length && coachUid) {
-  const planName = p => p === 'season' ? 'forfait saison' : p === '4w' ? 'forfait 4 semaines' : '';
-  const nm = x => cut(pseudoOf[x.uid] || 'Un athlète', 24);
-  const body = subscribed.length === 1
-    ? `${nm(subscribed[0])} s'est abonné${planName(subscribed[0].plan) ? ' (' + planName(subscribed[0].plan) + ')' : ''}${subscribed[0].status === 'trialing' ? ', essai gratuit en cours' : ''}.`
-    : `${subscribed.length} nouveaux abonnements : ${[...new Set(subscribed.map(nm))].slice(0, 3).join(', ')}${subscribed.length > 3 ? '…' : ''}.`;
-  add(coachUid, { tag: 'subscription', title: subscribed.length === 1 ? 'Nouvel abonnement' : 'Nouveaux abonnements', body, go: 'feed' });
-}
-
-/* rappel du bonus quotidien (seulement aux comptes qui ont un appareil abonné) */
-if (newBonus.length) {
+/* rappel du mercredi (seulement aux comptes qui ont un appareil abonné, jamais au coach) */
+if (newWed.length) {
   const withDevice = new Set(subs.map(s => s.uid));
-  for (const u of newBonus[0].users) {
-    if (!withDevice.has(u.uid)) continue;
-    add(u.uid, { tag: 'bonus', title: '🎁 Ton bonus quotidien t\'attend', body: u.cycle === 7
-      ? `Jour 7 de ta série : récupère tes ${u.coins} coins aujourd'hui !`
-      : `Ouvre Box Score pour récupérer tes ${u.coins} coins du jour${u.cycle > 1 ? ' et garder ta série (jour ' + u.cycle + ')' : ''}.`, go: 'today' });
+  for (const uid of newWed[0].users) {
+    if (!withDevice.has(uid) || uid === coachUid) continue;
+    add(uid, { tag: 'week', title: '💪 Les séances t\'attendent', body: 'Entraîne-toi cette semaine, les séances t\'attendent !', go: 'today' });
   }
 }
 
