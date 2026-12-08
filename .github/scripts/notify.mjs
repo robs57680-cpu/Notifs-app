@@ -1,6 +1,7 @@
 /* Envoie les notifications push de Box Score, aux navigateurs (Web Push) et aux applis iPhone / Android (Firebase Cloud Messaging) : message du coach, réaction reçue,
    séance validée par un autre athlète (avec ses points, au plus une notification par heure, séances regroupées), défis des pas (rappels à 11 h et 20 h, classements figés, podium prévenu),
    rappel du mercredi à 18 h pour ceux qui n'ont fait aucune séance de la semaine, résumé de la semaine — à tous les abonnés, coach compris — et, pour le coach seulement, nouvelle inscription.
+   2026-12-08 : message de bienvenue du coach écrit dans la conversation privée (dm) de chaque athlète qui n'a encore validé aucune séance (une seule fois).
    2026-12-08 : supprimés à la demande de Robin — « nouvelle séance publiée », rappel du bonus quotidien de 16 h, nouvel abonnement payant (Stripe abandonné).
    Lancé toutes les 15 minutes par .github/workflows/notify.yml. L'état (dernier passage, notifications déjà envoyées)
    est gardé dans Firestore : config/pushState. Il est enregistré AVANT l'envoi : en cas de plantage pendant l'envoi, mieux vaut une notification
@@ -25,7 +26,7 @@ if (!st.exists) {
   console.log('Première exécution : état initialisé, aucune notification envoyée.');
   process.exit(0);
 }
-const { lastRun, sent = [], sessLast } = st.data();
+const { lastRun, sent = [], sessLast, welcomed = [] } = st.data();
 const since = new Date(new Date(lastRun).getTime() - OVERLAP_MS).toISOString();
 const done = new Set(sent);
 
@@ -120,6 +121,27 @@ try {
 } catch (e) {
   console.error('Rappel du mercredi impossible : ' + (e.message || e));
 }
+/* message de bienvenue du coach (2026-12-08, demandé par Robin) : écrit UNE fois dans la conversation privée dm/{uid} (m/{id} + en-tête, comme dmSend
+   côté coach, started:true pour que l'athlète puisse répondre), à chaque athlète qui a un pseudo, aucune séance validée et pas encore de conversation.
+   Les uid déjà traités sont gardés dans pushState.welcomed (sans la limite KEEP) : ensuite, plus aucune lecture pour eux. */
+const WELCOME_TEXT = "Salut et bienvenue dans la box ! 👋 Moi c'est Robin, le coach. Chaque semaine, je publie 3 séances (+ 1 bonus) à faire quand tu veux, en salle ou à la maison grâce à la version 🏠 sans matériel. "
+  + "Commence par la séance 1 de la semaine, au niveau que l'appli te conseille, puis enregistre ton résultat pour entrer dans le classement. "
+  + "Un doute sur un mouvement, une question ? Réponds-moi ici, je te réponds dès que possible. 💪";
+const coachSnap0 = await db.doc('config/coach').get();
+const coachUid0 = coachSnap0.exists ? coachSnap0.data().uid : null;
+const welSet = new Set(welcomed);
+const newWelcome = [];
+try {
+  const cand = lSnap.docs.filter(d => d.id !== coachUid0 && !welSet.has(d.id) && d.data().pseudo
+    && !Object.values(d.data().entries || {}).some(e => e && e.at)).map(d => d.id);
+  for (let i = 0; i < cand.length; i += 100) {
+    const part = cand.slice(i, i + 100);
+    const heads = await db.getAll(...part.map(u => db.doc('dm/' + u)));
+    heads.forEach((h, k) => { welSet.add(part[k]); if (!h.exists) newWelcome.push(part[k]); });
+  }
+} catch (e) {
+  console.error('Message de bienvenue impossible : ' + (e.message || e));
+}
 /* ---------- DÉFIS DES PAS (Top de la communauté) ----------
    activity/{uid} = { day, steps, at, noon (pas de 0 h à 12 h), y: { day, steps } (total exact d'hier) }, écrit par l'appli.
    - Rappels : 11 h → 11 h 59 « avant midi » (clé « sn:jour »), 20 h → 20 h 59 « journée » (clé « sd:jour »), aux comptes qui ont relié Santé.
@@ -185,11 +207,11 @@ try {
   console.error('Défis des pas impossibles : ' + (e.message || e));
 }
 
-console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s)`);
+console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s) · bienvenue : ${newWelcome.length}`);
 
 const sessLastNext = newSess.length ? now.toISOString() : (sessLast || null);
-const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext });
-if (!newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length) { await saveState(); process.exit(0); }
+const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000) });
+if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length) { await saveState(); process.exit(0); }
 
 const subs = (await db.collection('pushSubs').get()).docs.map(d => ({ ...d.data(), id: d.id }));
 const coach = await db.doc('config/coach').get();
@@ -258,6 +280,12 @@ if (newWed.length) {
   }
 }
 
+/* message de bienvenue : notification à l'athlète s'il a déjà un appareil abonné */
+{
+  const withDevice = new Set(subs.map(s => s.uid));
+  for (const uid of newWelcome) if (withDevice.has(uid)) add(uid, { tag: 'dm', title: '📩 Message du coach', body: 'Bienvenue dans la box ! Robin, le coach, t\'a écrit un message.', go: 'today' });
+}
+
 /* défis des pas : rappels (comptes qui ont relié Santé) et podium */
 {
   const withDevice = new Set(subs.map(s => s.uid));
@@ -292,6 +320,16 @@ const badgeNext = s => { const c = counts[s.id]; const n = (c && c.at === s.at ?
 
 /* état enregistré avant l'envoi (voir l'entête) */
 await saveState();
+
+/* messages de bienvenue écrits dans les conversations privées (après l'état : en cas de plantage, un message manqué plutôt qu'un doublon) */
+for (const uid of newWelcome) {
+  try {
+    const at = new Date().toISOString(), id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    await db.doc('dm/' + uid + '/m/' + id).set({ from: 'coach', text: WELCOME_TEXT, at });
+    await db.doc('dm/' + uid).set({ uid, pseudo: String(pseudoOf[uid] || 'Athlète').slice(0, 30), started: true, lastAt: at, lastFrom: 'coach', lastText: WELCOME_TEXT.replace(/\s+/g, ' ').slice(0, 80) }, { merge: true });
+    console.log('Bienvenue envoyée à ' + (pseudoOf[uid] || uid));
+  } catch (e) { console.error('Bienvenue non écrite pour ' + uid + ' : ' + (e.message || e)); }
+}
 
 let ok = 0, gone = 0, fail = 0;
 const FCM_DEAD = new Set(['messaging/registration-token-not-registered', 'messaging/invalid-registration-token']);
