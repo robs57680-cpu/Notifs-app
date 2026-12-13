@@ -3,6 +3,8 @@
    rappel du mercredi à 18 h pour ceux qui n'ont fait aucune séance de la semaine, résumé de la semaine — à tous les abonnés, coach compris — et, pour le coach seulement, nouvelle inscription.
    2026-12-08 : message de bienvenue du coach écrit dans la conversation privée (dm) de chaque athlète qui n'a encore validé aucune séance (une seule fois).
    2026-12-08 : supprimés à la demande de Robin — « nouvelle séance publiée », rappel du bonus quotidien de 16 h, nouvel abonnement payant (Stripe abandonné).
+   2026-12-13 : défi par lien (parrainage) — le parrain est prévenu quand quelqu'un relève son défi (et s'il l'a dépassé), puis quand son filleul
+   a fait sa 3e séance (50 coins de parrainage à récupérer dans l'appli). Les comptes anonymes de la page défi ne comptent pas comme des inscrits.
    Lancé toutes les 15 minutes par .github/workflows/notify.yml. L'état (dernier passage, notifications déjà envoyées)
    est gardé dans Firestore : config/pushState. Il est enregistré AVANT l'envoi : en cas de plantage pendant l'envoi, mieux vaut une notification
    manquée que des doublons à chaque passage suivant. (Ce fichier remplace notify-weekly-recap.mjs : ne pas l'importer en plus.) */
@@ -71,7 +73,12 @@ try {
     for (const u of page.users) {
       const key = 'u:' + u.uid;
       if (done.has(key) || !u.metadata || !u.metadata.creationTime) continue;
-      if (new Date(u.metadata.creationTime).toISOString() <= since) continue;
+      /* 2026-12-13 : compte anonyme de la page défi (pas encore de connexion Apple / Google / e-mail) : pas un inscrit. Une fois relié, il garde
+         sa date de création (l'ouverture du lien, souvent plus de 15 min avant) : on prend donc les comptes reliés créés depuis moins de 3 jours. */
+      if (!u.providerData || !u.providerData.length) continue;
+      const cAt = new Date(u.metadata.creationTime).toISOString();
+      if (cAt <= since && cAt <= new Date(now.getTime() - 3 * 864e5).toISOString()) continue;
+      if (cAt <= since && !pseudoOf[u.uid]) continue; /* compte relié mais pas encore de pseudo : au passage suivant */
       newUsers.push({ uid: u.uid, key, name: pseudoOf[u.uid] || u.displayName || (u.email || '').split('@')[0] });
     }
     token = page.pageToken;
@@ -142,6 +149,31 @@ try {
 } catch (e) {
   console.error('Message de bienvenue impossible : ' + (e.message || e));
 }
+/* ---------- DÉFI PAR LIEN (2026-12-13) ----------
+   challenges/{code} = { uid (parrain), pseudo, name (metcon), t: { uid: { p (pseudo), over (passé devant le parrain), at } }, tAt } : écrit par la page web du défi.
+   refs/{uid du filleul} = { by (parrain), code, date, at } : écrit à la création du compte sur la page du défi.
+   - « X a relevé ton défi » (clé « df:code:uid ») ; « … et t'a dépassé » si over.
+   - « X a fait sa 3e séance : +50 coins » (clé « rf3:uid ») quand le filleul a 3 séances enregistrées (l'appli verse les coins à l'ouverture). */
+const newDefi = [], newRef3 = [];
+try {
+  const [chSnap, refSnap] = await Promise.all([db.collection('challenges').where('tAt', '>', since).get(), db.collection('refs').get()]);
+  for (const d of chSnap.docs) {
+    const c = d.data();
+    for (const [uid, x] of Object.entries(c.t || {})) {
+      const key = 'df:' + d.id + ':' + uid;
+      if (!x || done.has(key) || uid === c.uid || !c.uid || String(x.at || '') <= since) continue;
+      newDefi.push({ key, to: c.uid, name: x.p || pseudoOf[uid] || 'Un athlète', over: !!x.over, metcon: c.name || 'ton metcon' });
+    }
+  }
+  for (const d of refSnap.docs) {
+    const r = d.data(), key = 'rf3:' + d.id, lg = lSnap.docs.find(x => x.id === d.id);
+    if (!r.by || r.by === d.id || r.n3 || done.has(key) || !lg) continue; /* n3 : déjà prévenu (noté sur la fiche, la liste « sent » ne garde que les 400 dernières clés) */
+    const n = Object.values(lg.data().entries || {}).filter(e => e && e.at).length;
+    if (n >= 3 && pseudoOf[d.id]) newRef3.push({ key, to: r.by, name: pseudoOf[d.id] });
+  }
+} catch (e) {
+  console.error('Défis par lien impossibles : ' + (e.message || e));
+}
 /* ---------- DÉFIS DES PAS (Top de la communauté) ----------
    activity/{uid} = { day, steps, at, noon (pas de 0 h à 12 h), y: { day, steps } (total exact d'hier) }, écrit par l'appli.
    - Rappels : 11 h → 11 h 59 « avant midi » (clé « sn:jour »), 20 h → 20 h 59 « journée » (clé « sd:jour »), aux comptes qui ont relié Santé.
@@ -207,11 +239,11 @@ try {
   console.error('Défis des pas impossibles : ' + (e.message || e));
 }
 
-console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s) · bienvenue : ${newWelcome.length}`);
+console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s) · bienvenue : ${newWelcome.length} · défis relevés : ${newDefi.length} · parrainages (3 séances) : ${newRef3.length}`);
 
 const sessLastNext = newSess.length ? now.toISOString() : (sessLast || null);
-const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000) });
-if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length) { await saveState(); process.exit(0); }
+const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...newDefi.map(x => x.key), ...newRef3.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000) });
+if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length) { await saveState(); process.exit(0); }
 
 const subs = (await db.collection('pushSubs').get()).docs.map(d => ({ ...d.data(), id: d.id }));
 const coach = await db.doc('config/coach').get();
@@ -286,6 +318,24 @@ if (newWed.length) {
   for (const uid of newWelcome) if (withDevice.has(uid)) add(uid, { tag: 'dm', title: '📩 Message du coach', body: 'Bienvenue dans la box ! Robin, le coach, t\'a écrit un message.', go: 'today' });
 }
 
+/* défi par lien : le parrain est prévenu (s'il a un appareil abonné) */
+{
+  const withDevice = new Set(subs.map(s => s.uid));
+  const byTo = {};
+  newDefi.forEach(x => (byTo[x.to] = byTo[x.to] || []).push(x));
+  for (const [uid, l] of Object.entries(byTo)) {
+    if (!withDevice.has(uid)) continue;
+    const ov = l.filter(x => x.over);
+    const body = l.length === 1
+      ? (l[0].over ? `${cut(l[0].name, 24)} a relevé ton défi sur « ${cut(l[0].metcon, 50)} » et t'a dépassé ! À toi de reprendre ta place.` : `${cut(l[0].name, 24)} a relevé ton défi sur « ${cut(l[0].metcon, 50)} ». Va voir le classement !`)
+      : `${l.length} athlètes ont relevé tes défis${ov.length ? ` (${ov.length} t'${ov.length > 1 ? 'ont' : 'a'} dépassé)` : ''}. Va voir le classement !`;
+    add(uid, { tag: 'defi', title: ov.length ? '⚔️ Tu t\'es fait dépasser' : '⚔️ Défi relevé', body, go: 'board' });
+  }
+  for (const x of newRef3) {
+    if (!withDevice.has(x.to)) continue;
+    add(x.to, { tag: 'parrain', title: '🎁 Parrainage', body: `${cut(x.name, 24)} a fait sa 3e séance : +50 coins de parrainage ! Ouvre Box Score pour les récupérer.`, go: 'feed' });
+  }
+}
 /* défis des pas : rappels (comptes qui ont relié Santé) et podium */
 {
   const withDevice = new Set(subs.map(s => s.uid));
@@ -321,6 +371,8 @@ const badgeNext = s => { const c = counts[s.id]; const n = (c && c.at === s.at ?
 /* état enregistré avant l'envoi (voir l'entête) */
 await saveState();
 
+/* parrainage : 3e séance notée sur la fiche refs/{uid} (une seule notification par filleul) */
+for (const x of newRef3) { try { await db.doc('refs/' + x.key.slice(4)).set({ n3: now.toISOString() }, { merge: true }); } catch (e) { console.error('refs non noté : ' + (e.message || e)); } }
 /* messages de bienvenue écrits dans les conversations privées (après l'état : en cas de plantage, un message manqué plutôt qu'un doublon) */
 for (const uid of newWelcome) {
   try {
