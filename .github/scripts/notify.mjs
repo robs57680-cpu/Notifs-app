@@ -37,6 +37,16 @@ const [rSnap, aSnap, lSnap] = await Promise.all([
   db.doc('config/announcement').get(),
   db.collection('logs').get()
 ]);
+/* 2026-12-14 (demandé par Robin) : message privé d'un athlète → notification au coach. En-tête dm/{uid} : lastFrom 'ath', lastAt récent,
+   pas encore lu par le coach (coachSeen < lastAt). Une notification par conversation et par message (clé uid + lastAt). */
+let newDm = [];
+try {
+  const dSnap = await db.collection('dm').where('lastAt', '>', since).get();
+  newDm = dSnap.docs.map(d => ({ ...d.data(), id: d.id }))
+    .filter(x => x.lastFrom === 'ath' && x.lastAt && !(x.coachSeen && x.coachSeen >= x.lastAt))
+    .map(x => ({ uid: x.uid || x.id, pseudo: x.pseudo, text: x.lastText, key: 'dm:' + (x.uid || x.id) + ':' + x.lastAt }))
+    .filter(x => !done.has(x.key));
+} catch (e) { console.error('Messages privés illisibles : ' + (e.message || e)); }
 const newRx = rSnap.docs.map(d => ({ ...d.data(), id: d.id, key: 'r:' + d.id + ':' + d.data().at })).filter(x => !done.has(x.key) && x.to && x.from !== x.to);
 /* séances validées par les athlètes (apparues dans le fil) : logs/{uid}.entries[date].at. Une séance n'est notifiée qu'une fois (clé uid + date),
    même si l'athlète la modifie ensuite. Les REDO ne sont pas dans entries. Points : entries[date].pts, enregistrés par l'appli à la saisie (2026-12-08.1).
@@ -239,11 +249,11 @@ try {
   console.error('Défis des pas impossibles : ' + (e.message || e));
 }
 
-console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s) · bienvenue : ${newWelcome.length} · défis relevés : ${newDefi.length} · parrainages (3 séances) : ${newRef3.length}`);
+console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s) · bienvenue : ${newWelcome.length} · défis relevés : ${newDefi.length} · parrainages (3 séances) : ${newRef3.length} · messages privés au coach : ${newDm.length}`);
 
 const sessLastNext = newSess.length ? now.toISOString() : (sessLast || null);
-const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...newDefi.map(x => x.key), ...newRef3.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000) });
-if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length) { await saveState(); process.exit(0); }
+const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...newDefi.map(x => x.key), ...newRef3.map(x => x.key), ...newDm.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000) });
+if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length && !newDm.length) { await saveState(); process.exit(0); }
 
 const subs = (await db.collection('pushSubs').get()).docs.map(d => ({ ...d.data(), id: d.id }));
 const coach = await db.doc('config/coach').get();
@@ -301,6 +311,12 @@ if (joined.length && coachUid) {
     ? (names[0] ? `${names[0]} vient de s'inscrire.` : 'Un nouvel athlète vient de s\'inscrire.')
     : `${joined.length} nouveaux inscrits${names.length ? ' : ' + names.slice(0, 3).join(', ') + (names.length > 3 ? '…' : '') : ''}.`;
   add(coachUid, { tag: 'signup', title: joined.length === 1 ? 'Nouvel inscrit' : 'Nouveaux inscrits', body, go: 'feed' });
+}
+
+/* message privé d'un athlète : notification au coach, ouvre Messages › Privés (go 'msgs', appli 2026-12-14.2 ou plus récente) */
+if (coachUid) for (const x of newDm) {
+  if (x.uid === coachUid) continue;
+  add(coachUid, { tag: 'dmc-' + String(x.uid).slice(0, 40), title: '💬 ' + (cut(x.pseudo, 30) || 'Un athlète') + ' t\'a écrit', body: cut(x.text, 140) || 'Nouveau message privé.', go: 'msgs' });
 }
 
 /* rappel du mercredi (seulement aux comptes qui ont un appareil abonné, jamais au coach) */
