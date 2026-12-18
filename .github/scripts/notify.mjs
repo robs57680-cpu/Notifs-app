@@ -7,7 +7,15 @@
    a fait sa 3e séance (50 coins de parrainage à récupérer dans l'appli). Les comptes anonymes de la page défi ne comptent pas comme des inscrits.
    Lancé toutes les 15 minutes par .github/workflows/notify.yml. L'état (dernier passage, notifications déjà envoyées)
    est gardé dans Firestore : config/pushState. Il est enregistré AVANT l'envoi : en cas de plantage pendant l'envoi, mieux vaut une notification
-   manquée que des doublons à chaque passage suivant. (Ce fichier remplace notify-weekly-recap.mjs : ne pas l'importer en plus.) */
+   manquée que des doublons à chaque passage suivant. (Ce fichier remplace notify-weekly-recap.mjs : ne pas l'importer en plus.)
+   2026-12-18 (demandé par Robin : moins de lectures Firebase) : les fiches logs ne sont plus toutes relues à chaque passage.
+   - D'habitude : seulement les fiches modifiées depuis le passage précédent (champ upd, écrit par l'appli 2026-12-18.2 ou plus récente).
+   - Lecture complète de secours une fois par jour, au 1er passage après 18 h (heure de Paris) ; elle sert aussi au rappel du mercredi.
+   - Tant que des athlètes enregistrent des séances avec une ancienne appli (fiche sans upd, séance de moins de 3 jours : « legacy »),
+     la lecture complète a lieu aussi toutes les heures, pour que leurs séances soient quand même annoncées.
+   - Les pseudos sont gardés dans pushState.ps, les séances en attente de l'envoi horaire dans pushState.sessPend,
+     les filleuls déjà vérifiés (3 séances) dans pushState.rfSeen ; activity n'est lue qu'aux heures des défis des pas ;
+     wods : seulement les séances nommées dans les notifications. */
 import admin from 'firebase-admin';
 import webpush from 'web-push';
 
@@ -28,14 +36,37 @@ if (!st.exists) {
   console.log('Première exécution : état initialisé, aucune notification envoyée.');
   process.exit(0);
 }
-const { lastRun, sent = [], sessLast, welcomed = [] } = st.data();
+const { lastRun, sent = [], sessLast, welcomed = [], logsSince, lastFull, fullDay, legacy = false, ps = {}, sessPend = [], rfSeen = [] } = st.data();
 const since = new Date(new Date(lastRun).getTime() - OVERLAP_MS).toISOString();
 const done = new Set(sent);
+const parisParts = dt => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
+  .formatToParts(dt).map(x => [x.type, x.value]));
+const pNow = parisParts(now), todayP = `${pNow.year}-${pNow.month}-${pNow.day}`, hourP = Number(pNow.hour);
 
-const [rSnap, aSnap, lSnap] = await Promise.all([
+/* ---------- fiches logs : complètes ou seulement les modifiées (2026-12-18) ---------- */
+const FULL_HOUR = 18, LEGACY_EVERY_MS = 55 * 60 * 1000;
+let full = !logsSince || !lastFull || (hourP >= FULL_HOUR && fullDay !== todayP)
+  || (legacy && now.getTime() - new Date(lastFull).getTime() >= LEGACY_EVERY_MS);
+let logDocs;
+if (!full) {
+  try {
+    const updSince = new Date(new Date(logsSince).getTime() - OVERLAP_MS).toISOString();
+    logDocs = (await db.collection('logs').where('upd', '>', updSince).get()).docs;
+  } catch (e) { console.error('Lecture des fiches modifiées impossible, lecture complète : ' + (e.message || e)); full = true; }
+}
+if (full) logDocs = (await db.collection('logs').get()).docs;
+/* séances d'une ancienne appli (sans upd) : vues seulement par les lectures complètes → on les relit toutes les heures tant qu'il y en a */
+const legacyNext = full
+  ? logDocs.some(d => { const l = d.data(); return !l.upd && Object.values(l.entries || {}).some(e => e && e.at && now.getTime() - Date.parse(e.at) < 3 * 864e5); })
+  : legacy;
+console.log(`Fiches lues : ${logDocs.length} (${full ? 'lecture complète' : 'modifiées seulement'})${legacyNext ? ' · anciennes applis encore actives : lecture complète toutes les heures' : ''}`);
+/* séances cherchées depuis : le dernier passage (fiches modifiées) ou la lecture complète précédente (séances des anciennes applis) */
+const scanSince = full && lastFull && logsSince
+  ? new Date(Math.min(new Date(lastFull).getTime(), new Date(lastRun).getTime()) - OVERLAP_MS).toISOString() : since;
+
+const [rSnap, aSnap] = await Promise.all([
   db.collection('reactions').where('at', '>', since).get(),
-  db.doc('config/announcement').get(),
-  db.collection('logs').get()
+  db.doc('config/announcement').get()
 ]);
 /* 2026-12-14 (demandé par Robin) : message privé d'un athlète → notification au coach. En-tête dm/{uid} : lastFrom 'ath', lastAt récent,
    pas encore lu par le coach (coachSeen < lastAt). Une notification par conversation et par message (clé uid + lastAt). */
@@ -54,17 +85,19 @@ const newRx = rSnap.docs.map(d => ({ ...d.data(), id: d.id, key: 'r:' + d.id + '
    et partent regroupées au premier passage où l'heure est écoulée (on les cherche depuis le dernier envoi, pas depuis le dernier passage). */
 const SESS_GAP_MS = 60 * 60 * 1000;
 const sessReady = !sessLast || now.getTime() - new Date(sessLast).getTime() >= SESS_GAP_MS - 60 * 1000;
-const sessSince = sessLast ? new Date(Math.min(new Date(sessLast).getTime(), new Date(lastRun).getTime()) - OVERLAP_MS).toISOString() : since;
-const newSess = [];
-if (sessReady) for (const d of lSnap.docs) {
+/* 2026-12-18 : les fiches ne sont plus relues en entier → les séances trouvées entre deux envois sont gardées dans pushState.sessPend */
+const pend = new Map(sessPend.filter(x => x && x.key && !done.has(x.key)).map(x => [x.key, x]));
+for (const d of logDocs) {
   const lg = d.data(), entries = lg.entries || {};
   for (const [date, e] of Object.entries(entries)) {
-    if (!e || !e.at || e.at <= sessSince) continue;
+    if (!e || !e.at || e.at <= scanSince) continue;
     const key = 's:' + d.id + ':' + date;
     const pts = Number(e.pts);
-    if (!done.has(key)) newSess.push({ uid: d.id, pseudo: lg.pseudo, date, key, pts: Number.isFinite(pts) && pts > 0 ? pts : null });
+    if (!done.has(key)) pend.set(key, { uid: d.id, pseudo: lg.pseudo || '', date, key, pts: Number.isFinite(pts) && pts > 0 ? pts : null });
   }
 }
+const newSess = sessReady ? [...pend.values()] : [];
+const sessPendNext = sessReady ? [] : [...pend.values()].slice(-200);
 /* message du coach : document unique config/announcement. Notifié une seule fois par id, seulement si le coach a laissé « notify:true »
    (une simple correction du message est enregistrée avec notify:false), si le message est actif et publié depuis moins de 24 h. */
 const ANN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -74,7 +107,9 @@ const newAnn = (ann && ann.id && ann.active !== false && ann.notify === true && 
   ? [{ ...ann, key: 'a:' + ann.id }].filter(x => !done.has(x.key)) : [];
 /* nouveaux comptes : liste des comptes Firebase Authentication créés depuis le dernier passage (une seule notification par compte, clé « u:uid »).
    Le nom affiché est le pseudo s'il existe déjà, sinon le nom du compte, sinon le début de l'adresse e-mail. Une erreur de droits ne bloque pas les autres notifications. */
-const pseudoOf = Object.fromEntries(lSnap.docs.map(d => [d.id, d.data().pseudo]));
+/* pseudos : gardés d'un passage à l'autre (pushState.ps), refaits à neuf à chaque lecture complète */
+const pseudoOf = full ? {} : { ...ps };
+for (const d of logDocs) { const p = d.data().pseudo; if (typeof p === 'string' && p) pseudoOf[d.id] = p.slice(0, 30); }
 const newUsers = [];
 try {
   let token;
@@ -123,11 +158,12 @@ try {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', weekday: 'short' })
     .formatToParts(now).map(x => [x.type, x.value]));
   const hour = Number(p.hour), today = `${p.year}-${p.month}-${p.day}`, key = 'wed:' + today;
-  if (p.weekday === 'Wed' && hour >= WED_FROM_H && hour < WED_UNTIL_H && !done.has(key)) {
+  /* 2026-12-18 : seulement avec une lecture complète (celle de 18 h) : il faut toutes les fiches */
+  if (full && p.weekday === 'Wed' && hour >= WED_FROM_H && hour < WED_UNTIL_H && !done.has(key)) {
     const monday = addDays(today, -2);
     const dayP = iso => { const t = new Date(iso); if (isNaN(t)) return ''; const q = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(t).map(x => [x.type, x.value])); return `${q.year}-${q.month}-${q.day}`; };
     const users = [];
-    for (const d of lSnap.docs) {
+    for (const d of logDocs) {
       const lg = d.data();
       if (!lg.pseudo) continue;
       const did = Object.values(lg.entries || {}).some(e => e && e.at && dayP(e.at) >= monday);
@@ -149,7 +185,7 @@ const coachUid0 = coachSnap0.exists ? coachSnap0.data().uid : null;
 const welSet = new Set(welcomed);
 const newWelcome = [];
 try {
-  const cand = lSnap.docs.filter(d => d.id !== coachUid0 && !welSet.has(d.id) && d.data().pseudo
+  const cand = logDocs.filter(d => d.id !== coachUid0 && !welSet.has(d.id) && d.data().pseudo
     && !Object.values(d.data().entries || {}).some(e => e && e.at)).map(d => d.id);
   for (let i = 0; i < cand.length; i += 100) {
     const part = cand.slice(i, i + 100);
@@ -165,8 +201,9 @@ try {
    - « X a relevé ton défi » (clé « df:code:uid ») ; « … et t'a dépassé » si over.
    - « X a fait sa 3e séance : +50 coins » (clé « rf3:uid ») quand le filleul a 3 séances enregistrées (l'appli verse les coins à l'ouverture). */
 const newDefi = [], newRef3 = [];
+const rfSet = new Set(rfSeen);
 try {
-  const [chSnap, refSnap] = await Promise.all([db.collection('challenges').where('tAt', '>', since).get(), db.collection('refs').get()]);
+  const chSnap = await db.collection('challenges').where('tAt', '>', since).get();
   for (const d of chSnap.docs) {
     const c = d.data();
     for (const [uid, x] of Object.entries(c.t || {})) {
@@ -175,11 +212,22 @@ try {
       newDefi.push({ key, to: c.uid, name: x.p || pseudoOf[uid] || 'Un athlète', over: !!x.over, metcon: c.name || 'ton metcon' });
     }
   }
-  for (const d of refSnap.docs) {
-    const r = d.data(), key = 'rf3:' + d.id, lg = lSnap.docs.find(x => x.id === d.id);
-    if (!r.by || r.by === d.id || r.n3 || done.has(key) || !lg) continue; /* n3 : déjà prévenu (noté sur la fiche, la liste « sent » ne garde que les 400 dernières clés) */
-    const n = Object.values(lg.data().entries || {}).filter(e => e && e.at).length;
-    if (n >= 3 && pseudoOf[d.id]) newRef3.push({ key, to: r.by, name: pseudoOf[d.id] });
+  /* 2026-12-18 : plus de lecture de tous les refs. Seulement refs/{uid} des fiches lues qui ont au moins 3 séances et pas encore vérifiées
+     (pushState.rfSeen : vérifiées une fois pour toutes, sauf filleul sans pseudo, revu au passage suivant). */
+  const n3 = d => Object.values(d.data().entries || {}).filter(e => e && e.at).length >= 3;
+  const cand3 = logDocs.filter(d => !rfSet.has(d.id) && n3(d)).map(d => d.id);
+  for (let i = 0; i < cand3.length; i += 100) {
+    const part = cand3.slice(i, i + 100);
+    const snaps = await db.getAll(...part.map(u => db.doc('refs/' + u)));
+    snaps.forEach((s, k) => {
+      const id = part[k], key = 'rf3:' + id;
+      if (!s.exists) { rfSet.add(id); return; }
+      const r = s.data();
+      if (!r.by || r.by === id || r.n3 || done.has(key)) { rfSet.add(id); return; } /* n3 : déjà prévenu (noté sur la fiche, la liste « sent » ne garde que les 400 dernières clés) */
+      if (!pseudoOf[id]) return;
+      rfSet.add(id);
+      newRef3.push({ key, to: r.by, name: pseudoOf[id] });
+    });
   }
 } catch (e) {
   console.error('Défis par lien impossibles : ' + (e.message || e));
@@ -194,18 +242,24 @@ try {
      Les tours de roue (spins) viennent de config/challenges.steps = { on, noon: [1er, 2e, 3e], day: [...] } (1 / 0 / 0 par défaut).
    - Le podium reçoit une notification (clé « swn:jour:noon|day »). */
 const SW_DEF = [1, 0, 0]; /* par défaut : 1 tour de roue au 1er seulement */
-const parisParts = dt => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
-  .formatToParts(dt).map(x => [x.type, x.value]));
-const pNow = parisParts(now), todayP = `${pNow.year}-${pNow.month}-${pNow.day}`, hourP = Number(pNow.hour);
 const swRem = [], swWin = [], swKeys = [];
+let actRead = 0;
 try {
-  const [chSnap, winSnap, actSnap] = await Promise.all([db.doc('config/challenges').get(), db.doc('config/stepsWin').get(), db.collection('activity').get()]);
+  const [chSnap, winSnap] = await Promise.all([db.doc('config/challenges').get(), db.doc('config/stepsWin').get()]);
   const stc = (chSnap.exists && chSnap.data().steps) || {};
   const arr = a => [0, 1, 2].map(i => { const v = Math.round(Number((a || [])[i])); return Number.isFinite(v) && v >= 0 ? Math.min(10, v) : SW_DEF[i]; });
   /* actifs seulement quand le coach les a activés (Coach › Défis) ; aucun classement avant leur 1er jour (since) */
   const cfg = { on: stc.on === true, noon: arr(stc.noon), day: arr(stc.day), since: typeof stc.since === 'string' ? stc.since : todayP };
   if (cfg.on) {
-    const acts = actSnap.docs.map(d => ({ uid: d.id, ...d.data() })).filter(a => pseudoOf[a.uid] && Number.isInteger(a.steps));
+    /* 2026-12-18 : activity n'est lue que si un classement est à figer ou un rappel à envoyer (quelques passages par jour, plus 96) */
+    const W0 = winSnap.exists ? (winSnap.data().days || {}) : {};
+    const yest0 = addDays(todayP, -1);
+    const actNeeded = (hourP >= 13 && todayP >= cfg.since && !(W0[todayP] && W0[todayP].noon))
+      || (yest0 >= cfg.since && !(W0[yest0] && W0[yest0].day))
+      || (hourP === 12 && !done.has('sn:' + todayP)) || (hourP === 20 && !done.has('sd:' + todayP));
+    const actDocs = actNeeded ? (await db.collection('activity').get()).docs : [];
+    actRead = actDocs.length;
+    const acts = actDocs.map(d => ({ uid: d.id, ...d.data() })).filter(a => pseudoOf[a.uid] && Number.isInteger(a.steps));
     const atP = a => { const t = new Date(a.at || ''); if (isNaN(t)) return null; const q = parisParts(t); return { day: `${q.year}-${q.month}-${q.day}`, hour: Number(q.hour) }; };
     const noonVal = (a, D) => { if (a.day !== D) return null; if (Number.isInteger(a.noon)) return a.noon; const t = atP(a); return t && t.day === D && t.hour < 13 ? a.steps : null; };
     const dayVal = (a, D) => (a.y && a.y.day === D && Number.isInteger(a.y.steps)) ? a.y.steps : a.day === D ? a.steps : null;
@@ -250,16 +304,27 @@ try {
   console.error('Défis des pas impossibles : ' + (e.message || e));
 }
 
+if (actRead) console.log(`Activité (pas) lue : ${actRead} fiche(s)`);
 console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s) · bienvenue : ${newWelcome.length} · défis relevés : ${newDefi.length} · parrainages (3 séances) : ${newRef3.length} · messages privés au coach : ${newDm.length}`);
 
 const sessLastNext = newSess.length ? now.toISOString() : (sessLast || null);
-const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...newDefi.map(x => x.key), ...newRef3.map(x => x.key), ...newDm.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000) });
+const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...newDefi.map(x => x.key), ...newRef3.map(x => x.key), ...newDm.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000),
+  /* 2026-12-18 : lectures allégées */
+  logsSince: now.toISOString(), lastFull: full ? now.toISOString() : (lastFull || null), fullDay: full && hourP >= FULL_HOUR ? todayP : (fullDay || null),
+  legacy: legacyNext, ps: pseudoOf, sessPend: sessPendNext, rfSeen: [...rfSet].slice(-5000) });
 if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length && !newDm.length) { await saveState(); process.exit(0); }
 
 const subs = (await db.collection('pushSubs').get()).docs.map(d => ({ ...d.data(), id: d.id }));
 const coach = await db.doc('config/coach').get();
 const coachUid = coach.exists ? coach.data().uid : null;
 
+/* 2026-12-18 : seulement les séances nommées dans les notifications (avant : toute la collection wods) */
+const wodsOf = async dates => {
+  const ids = [...new Set(dates.filter(d => typeof d === 'string' && d && !d.includes('/')))];
+  if (!ids.length) return {};
+  const snaps = await db.getAll(...ids.map(d => db.doc('wods/' + d)));
+  return Object.fromEntries(snaps.filter(x => x.exists).map(x => [x.id, x.data()]));
+};
 const msgs = {};
 const add = (uid, m) => (msgs[uid] = msgs[uid] || []).push(m);
 
@@ -276,7 +341,7 @@ if (newRecap.length) {
   }
 }
 if (newRx.length) {
-  const wods = Object.fromEntries((await db.collection('wods').get()).docs.map(d => [d.id, d.data()]));
+  const wods = await wodsOf(newRx.map(r => r.date));
   const by = {};
   newRx.forEach(r => (by[r.to] = by[r.to] || []).push(r));
   for (const [uid, l] of Object.entries(by)) {
@@ -288,7 +353,7 @@ if (newRx.length) {
 }
 
 if (newSess.length) {
-  const wods = Object.fromEntries((await db.collection('wods').get()).docs.map(d => [d.id, d.data()]));
+  const wods = await wodsOf(newSess.map(x => x.date));
   for (const uid of new Set(subs.map(s => s.uid))) {
     const l = newSess.filter(x => x.uid !== uid); /* pas de notification pour sa propre séance */
     if (!l.length) continue;
