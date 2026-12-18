@@ -4,7 +4,6 @@
   "type": "module",
   "dependencies": {
     "firebase-admin": "^12.7.0",
-    "stripe": "^17.5.0",
     "web-push": "^3.6.7"
   }
 }
