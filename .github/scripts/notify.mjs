@@ -15,9 +15,11 @@
      la lecture complète a lieu aussi toutes les heures, pour que leurs séances soient quand même annoncées.
    - Les pseudos sont gardés dans pushState.ps, les séances en attente de l'envoi horaire dans pushState.sessPend,
      les filleuls déjà vérifiés (3 séances) dans pushState.rfSeen ; activity n'est lue qu'aux heures des défis des pas ;
-     wods : seulement les séances nommées dans les notifications. */
+   wods : seulement les séances nommées dans les notifications.
+   2026-12-24 (demandé par Robin) : RIVALITÉ — duels de la semaine, résultat figé et notifications (voir rival.mjs). */
 import admin from 'firebase-admin';
 import webpush from 'web-push';
+import { makeGroups, freeze, rankOf, mondayOf as rvMonday } from './rival.mjs';
 
 const need = n => { const v = process.env[n]; if (!v) { console.error('Secret manquant : ' + n); process.exit(1); } return v; };
 admin.initializeApp({ credential: admin.credential.cert(JSON.parse(need('FIREBASE_SERVICE_ACCOUNT'))) });
@@ -36,7 +38,7 @@ if (!st.exists) {
   console.log('Première exécution : état initialisé, aucune notification envoyée.');
   process.exit(0);
 }
-const { lastRun, sent = [], sessLast, welcomed = [], logsSince, lastFull, fullDay, legacy = false, ps = {}, sessPend = [], rfSeen = [] } = st.data();
+const { lastRun, sent = [], sessLast, welcomed = [], logsSince, lastFull, fullDay, legacy = false, ps = {}, sessPend = [], rfSeen = [], rv: rvState = {} } = st.data();
 const since = new Date(new Date(lastRun).getTime() - OVERLAP_MS).toISOString();
 const done = new Set(sent);
 const parisParts = dt => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
@@ -47,6 +49,20 @@ const pNow = parisParts(now), todayP = `${pNow.year}-${pNow.month}-${pNow.day}`,
 const FULL_HOUR = 18, LEGACY_EVERY_MS = 55 * 60 * 1000;
 let full = !logsSince || !lastFull || (hourP >= FULL_HOUR && fullDay !== todayP)
   || (legacy && now.getTime() - new Date(lastFull).getTime() >= LEGACY_EVERY_MS);
+/* rivalité : config/features.rival = 'coach' (test : seul le coach est prévenu) ou 'on'. Les duels de la semaine (rival/{lundi}) sont créés le lundi
+   au 1er passage après 4 h (le temps que les téléphones envoient leurs derniers points), ou tout de suite si la rivalité vient d'être activée. */
+const RV_HOUR = 4, rvMon = rvMonday(todayP);
+let rvMode = 'off', rvDoc = null, rvMake = false;
+try {
+  const f = await db.doc('config/features').get();
+  rvMode = (f.exists && f.data().rival) || 'off';
+  if (rvMode === 'coach' || rvMode === 'on') {
+    const d = await db.doc('rival/' + rvMon).get();
+    rvDoc = d.exists ? d.data() : null;
+    rvMake = !rvDoc && (todayP !== rvMon || hourP >= RV_HOUR);
+    if (rvMake) full = true;
+  } else rvMode = 'off';
+} catch (e) { rvMode = 'off'; console.error('Rivalité illisible : ' + (e.message || e)); }
 let logDocs;
 if (!full) {
   try {
@@ -304,6 +320,81 @@ try {
   console.error('Défis des pas impossibles : ' + (e.message || e));
 }
 
+/* ---------- RIVALITÉ (2026-12-24) ----------
+   Points lus dans logs/{uid}.chp['lundi:rv'], publiés par l'appli de chaque athlète (le serveur ne sait pas calculer les points).
+   Notifications (jamais à ceux qui ont coupé, chp['rv:mute'] ou chp['rv:off']) : nouveau rival le lundi à partir de 8 h ; rival passé devant (1 par jour) ;
+   encouragement reçu ; dernier jour, le dimanche à 17 h. En test (« coach »), seul le coach les reçoit. */
+const rvMsgs = [], rvNext = { mon: rvMon, lead: (rvState.mon === rvMon && rvState.lead) || {}, day: (rvState.mon === rvMon && rvState.day) || {} };
+const RV_ENC = ['tu es sur la bonne voie !', 'continue comme ça !', 'ne lâche rien, la semaine n’est pas finie !', 'belle semaine, tu assures !', 'il reste du temps pour te surpasser !'];
+if (rvMode !== 'off') try {
+  const F = n => n.toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + (n >= 2 ? ' points' : ' point');
+  const nm = u => cut(pseudoOf[u] || 'Un athlète', 24);
+  if (rvMake && full) {
+    const pm = addDays(rvMon, -7), pRef = db.doc('rival/' + pm), pSnap = await pRef.get(), prev = pSnap.exists ? pSnap.data() : null;
+    const logs = Object.fromEntries(logDocs.map(d => [d.id, d.data()]));
+    if (prev && !prev.res) await pRef.set(freeze(prev, logs, pm), { merge: true });
+    const { g, avg } = makeGroups(logs, rvMon, now, prev);
+    rvDoc = { at: now.toISOString(), g, avg };
+    await db.doc('rival/' + rvMon).set(rvDoc);
+    rvNext.lead = {}; rvNext.day = {};
+    console.log('Rivalité, semaine du ' + rvMon + ' : ' + (Object.values(g).map(x => x.m.map(nm).join(' / ')).join(' · ') || 'pas assez d’athlètes'));
+  }
+  const G = Object.entries((rvDoc && rvDoc.g) || {}), seenL = new Map(logDocs.map(d => [d.id, d.data()]));
+  const need = async uids => { /* fiches des membres pas lues à ce passage */
+    const miss = [...new Set(uids)].filter(u => !seenL.has(u));
+    for (let i = 0; i < miss.length; i += 100) (await db.getAll(...miss.slice(i, i + 100).map(u => db.doc('logs/' + u)))).forEach(x => seenL.set(x.id, x.exists ? x.data() : {}));
+  };
+  const chp = (u, k) => Number(((seenL.get(u) || {}).chp || {})[k]) || 0;
+  const mute = u => chp(u, 'rv:mute') > 0 || chp(u, 'rv:off') > 0;
+  const say = (uid, tag, title, body) => { if (!mute(uid)) rvMsgs.push({ uid, tag, title, body }); };
+  /* nouveau rival : lundi 8 h → 12 h */
+  const kNew = 'rvn:' + rvMon, kEnd = 'rvd:' + rvMon;
+  if (todayP === rvMon && hourP >= 8 && hourP < 12 && G.length && !done.has(kNew)) {
+    swKeys.push(kNew); await need(G.flatMap(([, x]) => x.m));
+    for (const [, x] of G) for (const u of x.m) {
+      const o = x.m.filter(v => v !== u);
+      say(u, 'rival', '⚔️ Nouveau rival', o.length > 1 ? `Cette semaine, tu affrontes ${nm(o[0])} et ${nm(o[1])}. Que le meilleur gagne !` : `Cette semaine, tu affrontes ${nm(o[0])}. Que le meilleur gagne !`);
+    }
+  }
+  /* dernier jour : dimanche 17 h → 20 h */
+  if (todayP === addDays(rvMon, 6) && hourP >= 17 && hourP < 20 && G.length && !done.has(kEnd)) {
+    swKeys.push(kEnd); await need(G.flatMap(([, x]) => x.m));
+    for (const [, x] of G) {
+      const r = rankOf(x.m, seenL, rvMon);
+      for (const u of x.m) {
+        if (rvNext.day[u] === todayP) continue;
+        const me = r.find(y => y.u === u), top = r[0], sec = r.find(y => y.u !== u);
+        rvNext.day[u] = todayP;
+        say(u, 'rival', '⏳ Dernier jour du duel', me.p === sec.p ? `Égalité avec ${nm(sec.u)} ! Tu as jusqu'à minuit pour faire la différence.`
+          : me.p === top.p ? `Tu mènes de ${F(Math.round((me.p - sec.p) * 10) / 10)} devant ${nm(sec.u)}. Tiens jusqu'à minuit !`
+          : `Il te manque ${F(Math.round((top.p - me.p) * 10) / 10)} pour rattraper ${nm(top.u)}. Tu as jusqu'à minuit !`);
+      }
+    }
+  }
+  /* rival passé devant : seulement les duels dont une fiche vient de changer */
+  const chg = new Set(logDocs.map(d => d.id)), moved = G.filter(([, x]) => x.m.some(u => chg.has(u)));
+  if (moved.length) await need(moved.flatMap(([, x]) => x.m));
+  for (const [id, x] of moved) {
+    const r = rankOf(x.m, seenL, rvMon), old = rvNext.lead[id];
+    if (!(r[0].p > 0) || (r[1] && r[1].p === r[0].p)) continue; /* égalité : personne n'est passé devant */
+    rvNext.lead[id] = r[0].u;
+    if (!old || old === r[0].u || rvNext.day[old] === todayP || hourP < 8) continue;
+    rvNext.day[old] = todayP;
+    const me = r.find(y => y.u === old), f = (seenL.get(r[0].u) || {}).sex === 'F';
+    say(old, 'rival', '⚔️ Tu t\'es fait dépasser', `${f ? 'Ta rivale' : 'Ton rival'} ${nm(r[0].u)} t'est passé${f ? 'e' : ''} devant aujourd'hui (${F(Math.round((r[0].p - me.p) * 10) / 10)} d'avance). À toi de jouer !`);
+  }
+  /* encouragements reçus */
+  const eSnap = await db.collection('rvenc').where('at', '>', since).get();
+  const enc = eSnap.docs.map(d => ({ ...d.data(), key: 'rve:' + d.id })).filter(x => x.to && x.from && !x.seen && !done.has(x.key));
+  if (enc.length) await need(enc.flatMap(x => [x.to, x.from]));
+  for (const x of enc) {
+    swKeys.push(x.key);
+    say(x.to, 'rivalenc', '📣 Encouragement', `${(seenL.get(x.from) || {}).sex === 'F' ? 'Ta rivale' : 'Ton rival'}, ${nm(x.from)}, t'encourage, ${RV_ENC[x.m] || RV_ENC[0]}`);
+  }
+} catch (e) {
+  console.error('Rivalité impossible : ' + (e.message || e));
+}
+
 if (actRead) console.log(`Activité (pas) lue : ${actRead} fiche(s)`);
 console.log(`Nouveau message du coach : ${newAnn.length} · nouvelles réactions : ${newRx.length} · nouvelles séances validées : ${newSess.length}${sessReady ? '' : ' (attente : 1 envoi par heure)'} · nouveaux comptes : ${newUsers.length} · résumé de la semaine : ${newRecap.length} · rappel du mercredi : ${newWed.length ? newWed[0].users.length + ' compte(s)' : 'non'} · défis des pas : ${swRem.length} rappel(s), ${swWin.length} gagnant(s) · bienvenue : ${newWelcome.length} · défis relevés : ${newDefi.length} · parrainages (3 séances) : ${newRef3.length} · messages privés au coach : ${newDm.length}`);
 
@@ -311,8 +402,8 @@ const sessLastNext = newSess.length ? now.toISOString() : (sessLast || null);
 const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...newDefi.map(x => x.key), ...newRef3.map(x => x.key), ...newDm.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000),
   /* 2026-12-18 : lectures allégées */
   logsSince: now.toISOString(), lastFull: full ? now.toISOString() : (lastFull || null), fullDay: full && hourP >= FULL_HOUR ? todayP : (fullDay || null),
-  legacy: legacyNext, ps: pseudoOf, sessPend: sessPendNext, rfSeen: [...rfSet].slice(-5000) });
-if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length && !newDm.length) { await saveState(); process.exit(0); }
+  legacy: legacyNext, ps: pseudoOf, sessPend: sessPendNext, rfSeen: [...rfSet].slice(-5000), rv: rvMode === 'off' ? rvState : rvNext });
+if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length && !newDm.length && !rvMsgs.length) { await saveState(); process.exit(0); }
 
 const subs = (await db.collection('pushSubs').get()).docs.map(d => ({ ...d.data(), id: d.id }));
 const coach = await db.doc('config/coach').get();
@@ -418,6 +509,8 @@ if (newWed.length) {
     add(x.to, { tag: 'parrain', title: '🎁 Parrainage', body: `${cut(x.name, 24)} a fait sa 3e séance : +50 coins de parrainage ! Ouvre Box Score pour les récupérer.`, go: 'feed' });
   }
 }
+/* rivalité */
+for (const m of rvMsgs) if ((rvMode === 'on' || m.uid === coachUid) && subs.some(s => s.uid === m.uid)) add(m.uid, { tag: m.tag, title: m.title, body: m.body, go: 'rival' });
 /* défis des pas : rappels (comptes qui ont relié Santé) et podium */
 {
   const withDevice = new Set(subs.map(s => s.uid));
