@@ -38,7 +38,7 @@ if (!st.exists) {
   console.log('Première exécution : état initialisé, aucune notification envoyée.');
   process.exit(0);
 }
-const { lastRun, sent = [], sessLast, welcomed = [], logsSince, lastFull, fullDay, legacy = false, ps = {}, sessPend = [], rfSeen = [], rv: rvState = {} } = st.data();
+const { lastRun, sent = [], sessLast, welcomed = [], opened = [], logsSince, lastFull, fullDay, legacy = false, ps = {}, sessPend = [], rfSeen = [], rv: rvState = {} } = st.data();
 const since = new Date(new Date(lastRun).getTime() - OVERLAP_MS).toISOString();
 const done = new Set(sent);
 const parisParts = dt => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
@@ -211,6 +211,26 @@ try {
 } catch (e) {
   console.error('Message de bienvenue impossible : ' + (e.message || e));
 }
+/* 2026-12-30 (Robin) : conversation ouverte une fois aux ANCIENS athlètes (séances faites avant le message de bienvenue, jamais contactés), pour qu'ils puissent écrire au coach.
+   OLD_DM = 'count' : écrit seulement le nombre de destinataires dans le journal · 'send' : envoie · '' : éteint.
+   Seulement pendant une lecture complète (full), athlètes avec une séance dans les 28 derniers jours. Déjà traités : pushState.opened. */
+const OLD_DM = 'send', OLD_MAX = 100; /* plus de 100 destinataires : rien n'est envoyé, seulement signalé dans le journal */
+const OLD_TEXT = "Salut ! 👋 Tu peux maintenant m'écrire ici. Une question sur une séance, un mouvement ou l'appli ? Réponds à ce message, je te réponds dès que possible. 💪 Robin";
+const openSet = new Set(opened);
+const newOpen = [];
+if (OLD_DM && full) try {
+  const min = new Date(now.getTime() - 28 * 864e5).toISOString();
+  const cand = logDocs.filter(d => d.id !== coachUid0 && !openSet.has(d.id) && !newWelcome.includes(d.id) && d.data().pseudo
+    && Object.values(d.data().entries || {}).some(e => e && e.at && e.at >= min)).map(d => d.id);
+  for (let i = 0; i < cand.length; i += 100) {
+    const part = cand.slice(i, i + 100);
+    const heads = await db.getAll(...part.map(u => db.doc('dm/' + u)));
+    heads.forEach((h, k) => { if (h.exists && h.data().started) { if (OLD_DM === 'send') openSet.add(part[k]); } else newOpen.push(part[k]); });
+  }
+  console.log('Anciens athlètes sans conversation : ' + newOpen.length + (OLD_DM === 'send' ? ' (envoi)' : ' (compte seulement, rien envoyé)'));
+  if (newOpen.length > OLD_MAX) { console.error('Trop de destinataires, aucun envoi.'); newOpen.length = 0; }
+  if (OLD_DM === 'send') newOpen.forEach(u => openSet.add(u)); else newOpen.length = 0;
+} catch (e) { newOpen.length = 0; console.error('Anciens athlètes : ' + (e.message || e)); }
 /* ---------- DÉFI PAR LIEN (2026-12-13) ----------
    challenges/{code} = { uid (parrain), pseudo, name (metcon), t: { uid: { p (pseudo), over (passé devant le parrain), at } }, tAt } : écrit par la page web du défi.
    refs/{uid du filleul} = { by (parrain), code, date, at } : écrit à la création du compte sur la page du défi.
@@ -402,8 +422,8 @@ const sessLastNext = newSess.length ? now.toISOString() : (sessLast || null);
 const saveState = () => stRef.set({ lastRun: now.toISOString(), sent: [...sent, ...newAnn.map(x => x.key), ...newRx.map(x => x.key), ...newSess.map(x => x.key), ...newUsers.map(x => x.key), ...newRecap.map(x => x.key), ...newWed.map(x => x.key), ...newDefi.map(x => x.key), ...newRef3.map(x => x.key), ...newDm.map(x => x.key), ...swKeys].slice(-KEEP), sessLast: sessLastNext, welcomed: [...welSet].slice(-5000),
   /* 2026-12-18 : lectures allégées */
   logsSince: now.toISOString(), lastFull: full ? now.toISOString() : (lastFull || null), fullDay: full && hourP >= FULL_HOUR ? todayP : (fullDay || null),
-  legacy: legacyNext, ps: pseudoOf, sessPend: sessPendNext, rfSeen: [...rfSet].slice(-5000), rv: rvMode === 'off' ? rvState : rvNext });
-if (!newWelcome.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length && !newDm.length && !rvMsgs.length) { await saveState(); process.exit(0); }
+  legacy: legacyNext, opened: [...openSet], ps: pseudoOf, sessPend: sessPendNext, rfSeen: [...rfSet].slice(-5000), rv: rvMode === 'off' ? rvState : rvNext });
+if (!newWelcome.length && !newOpen.length && !newAnn.length && !newRx.length && !newSess.length && !newUsers.length && !newRecap.length && !newWed.length && !swRem.length && !swWin.length && !newDefi.length && !newRef3.length && !newDm.length && !rvMsgs.length) { await saveState(); process.exit(0); }
 
 const subs = (await db.collection('pushSubs').get()).docs.map(d => ({ ...d.data(), id: d.id }));
 const coach = await db.doc('config/coach').get();
@@ -491,6 +511,12 @@ if (newWed.length) {
   for (const uid of newWelcome) if (withDevice.has(uid)) add(uid, { tag: 'dm', title: '📩 Message du coach', body: 'Bienvenue dans la box ! Robin, le coach, t\'a écrit un message.', go: 'today' });
 }
 
+/* anciens athlètes : même notification que tout message du coach */
+{
+  const withDevice = new Set(subs.map(s => s.uid));
+  for (const uid of newOpen) if (withDevice.has(uid)) add(uid, { tag: 'dm', title: '📩 Message du coach', body: 'Une question ? Tu peux maintenant écrire au coach.', go: 'msgs' });
+}
+
 /* défi par lien : le parrain est prévenu (s'il a un appareil abonné) */
 {
   const withDevice = new Set(subs.map(s => s.uid));
@@ -549,12 +575,12 @@ await saveState();
 /* parrainage : 3e séance notée sur la fiche refs/{uid} (une seule notification par filleul) */
 for (const x of newRef3) { try { await db.doc('refs/' + x.key.slice(4)).set({ n3: now.toISOString() }, { merge: true }); } catch (e) { console.error('refs non noté : ' + (e.message || e)); } }
 /* messages de bienvenue écrits dans les conversations privées (après l'état : en cas de plantage, un message manqué plutôt qu'un doublon) */
-for (const uid of newWelcome) {
+for (const [uid, WTX] of [...newWelcome.map(u => [u, WELCOME_TEXT]), ...newOpen.map(u => [u, OLD_TEXT])]) {
   try {
     const at = new Date().toISOString(), id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    await db.doc('dm/' + uid + '/m/' + id).set({ from: 'coach', text: WELCOME_TEXT, at });
-    await db.doc('dm/' + uid).set({ uid, pseudo: String(pseudoOf[uid] || 'Athlète').slice(0, 30), started: true, lastAt: at, lastFrom: 'coach', lastText: WELCOME_TEXT.replace(/\s+/g, ' ').slice(0, 80) }, { merge: true });
-    console.log('Bienvenue envoyée à ' + (pseudoOf[uid] || uid));
+    await db.doc('dm/' + uid + '/m/' + id).set({ from: 'coach', text: WTX, at });
+    await db.doc('dm/' + uid).set({ uid, pseudo: String(pseudoOf[uid] || 'Athlète').slice(0, 30), started: true, lastAt: at, lastFrom: 'coach', lastText: WTX.replace(/\s+/g, ' ').slice(0, 80) }, { merge: true });
+    console.log((WTX === OLD_TEXT ? 'Conversation ouverte : ' : 'Bienvenue envoyée à ') + (pseudoOf[uid] || uid));
   } catch (e) { console.error('Bienvenue non écrite pour ' + uid + ' : ' + (e.message || e)); }
 }
 
